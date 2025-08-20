@@ -6,6 +6,7 @@ __pycache__/
 *.gz
 *.pth
 *.pt
+*.dcm
 
 # Distribution / packaging
 .Python
