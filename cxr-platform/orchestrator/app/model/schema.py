@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 class WebhookPayload(BaseModel):
     StudyInstanceUID: str
@@ -13,8 +13,8 @@ class WebhookResponse(BaseModel):
     message: str
 
 class SegmentationResult(BaseModel):
-    mask: str  # S3 URI of the segmentation mask
-    overlay: str  # S3 URI of the segmentation overlay
+    mask: str = Field(..., description="S3 URI of the segmentation mask")
+    overlay: str = Field(..., description="S3 URI of the segmentation overlay")
 
 class SegmentationPayload(BaseModel):
     image: str  # base64 인코딩된 문자열
@@ -28,6 +28,8 @@ class ClassificationPayload(BaseModel):
     s3_prefix: str
 
 class ClassificationResult(BaseModel):
-    label: str  # 분류 결과 레이블
-    confidence: float  # 분류 확신도
-    xai: str  # XAI 결과 (예: Grad-CAM 이미지의 S3 URI)
+    class_id: int = Field(..., description="분류된 클래스의 ID (예: 0=normal, 1=pneumonia, 2=abnormal)")
+    class_name: str = Field(..., description="분류된 클래스의 이름")
+    confidence: float = Field(..., description="예측 확신도 (0~1)")
+    probabilities: Dict[str, float] = Field(..., description="각 클래스별 확률 dictionary")
+    heatmap_s3_path: str = Field(..., description="XAI 히트맵 이미지의 S3 경로")

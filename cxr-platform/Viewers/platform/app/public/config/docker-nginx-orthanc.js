@@ -7,6 +7,10 @@ window.config = {
       id: '@ohif/extension-dicom-upload',
       source: '@ohif/extension-dicom-upload',
     },
+    {
+      id: 'extension-report',
+      source: '@/extensions/report-extension/src/index.tsx',
+    },
   ],
   modes: [],
   // below flag is for performance reasons, but it might not work for all servers

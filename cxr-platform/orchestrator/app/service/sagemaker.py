@@ -48,7 +48,7 @@ def invoke_segmentation(image_path: Path, study_uid: str, s3_bucket: str = s3_bu
     # JSON payload
     payload = payload_model.model_dump_json()
 
-    # SageMaker 엔드포인트 호출
+    # SageMaker 엔드포인트 호출 (타임아웃 300초)
     response = runtime.invoke_endpoint(
         EndpointName=endpoint,
         ContentType="application/json",
@@ -71,9 +71,11 @@ def invoke_classification(raw_image_path: Path, mask_image_path: Path,study_uid:
         endpoint (str): SageMaker 엔드포인트 이름
     Returns:
         ClassificationResult:
-            label (str): 분류 결과 레이블
-            confidence (float): 분류 확신도
-            xai (str): XAI 결과 이미지의 S3 URI
+            class_id (int): 분류된 클래스의 ID
+            class_name (str): 분류된 클래스의 이름
+            confidence (float): 예측 확신도 (0~1)
+            probabilities (Dict[str, float]): 각 클래스별 확률
+            heatmap_s3_path (str): XAI 히트맵 이미지의 S3 경로
     """
     # JPEG 이미지 → bytes (입력 크기 그대로 유지)
     image = Image.open(raw_image_path).convert("RGB")
@@ -102,7 +104,7 @@ def invoke_classification(raw_image_path: Path, mask_image_path: Path,study_uid:
     # JSON payload
     payload = payload_model.model_dump_json()
 
-    # SageMaker 엔드포인트 호출
+    # SageMaker 엔드포인트 호출 (타임아웃 300초)
     response = runtime.invoke_endpoint(
         EndpointName=endpoint,
         ContentType="application/json",
@@ -112,7 +114,9 @@ def invoke_classification(raw_image_path: Path, mask_image_path: Path,study_uid:
     # 결과 파싱
     result = json.loads(response["Body"].read().decode())
     return ClassificationResult(
-        label=result["label"],   # 예. label="Normal"
-        confidence=result["confidence"],  # 예. confidence=0.95
-        xai=result["xai"]  # 예. xai="s3://example-bucket/xai_result.png"
+        class_id=result["class_id"],
+        class_name=result["class_name"],
+        confidence=result["confidence"],
+        probabilities=result["probabilities"],
+        heatmap_s3_path=result["heatmap_s3_path"]  # SageMaker 응답의 XAI 결과 경로
     )

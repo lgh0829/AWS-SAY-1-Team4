@@ -1,217 +1,223 @@
-import os, json
+import os, json, re
 import boto3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from botocore.config import Config
 from app.core.config import settings
+import logging
 
 AWS_REGION = settings.AWS_REGION
 BEDROCK_KB_ID = settings.BEDROCK_KB_ID
-BEDROCK_KB_MODEL_ID = settings.BEDROCK_KB_MODEL_ID
+BEDROCK_MODEL_ID = settings.BEDROCK_MODEL_ID
 
-# 연결/재시도 설정(과도한 재시도는 지연을 유발할 수 있으니 상황에 맞게 조절)
-_boto_cfg = Config(
-    retries={"max_attempts": 3, "mode": "standard"},
-    read_timeout=30,
-    connect_timeout=10,
-    region_name=AWS_REGION,
-)
+# Constants
+TOPK_DEFAULT = 5
+MAX_TOKENS = 200
+TEMP = 0.1
+TOP_P = 0.8
 
-# Boto3 clients
-agent_rt = boto3.client("bedrock-agent-runtime", config=_boto_cfg)
-bedrock_rt = boto3.client("bedrock-runtime", config=_boto_cfg)
+# Quadrant mapping
+_QMAP = {
+    "rll": "right_lower", "rl": "right_lower", "right_lower": "right_lower",
+    "rul": "right_upper", "ru": "right_upper", "right_upper": "right_upper",
+    "lll": "left_lower",  "ll": "left_lower",  "left_lower": "left_lower",
+    "lul": "left_upper",  "lu": "left_upper",  "left_upper": "left_upper",
+    "right_lower_lobe": "right_lower",
+    "right_upper_lobe": "right_upper",
+    "left_lower_lobe": "left_lower",
+    "left_upper_lobe": "left_upper",
+}
 
-# -----------------------------------------------------------------------------
-# KB Retrieve
-# -----------------------------------------------------------------------------
-def kb_retrieve(
-    query_text: str,
-    kb_id: Optional[str] = None,
-    k: int = 5,
-    metadata_filter: Optional[Dict[str, Any]] = None,
-    max_pages: int = 1,
-) -> List[Dict[str, Any]]:
-    """
-    Bedrock Knowledge Base에서 유사 문서 검색.
+def _norm_quad(x: str) -> str:
+    s = (x or "").strip().lower().replace(" ", "_")
+    return _QMAP.get(s, s)
 
-    metadata_filter 예시(AND/OR 조합 가능):
-    {
-      "and": [
-        {"equals": {"key": "label", "value": "pneumonia"}},
-        {"equals": {"key": "view", "value": "PA"}}
-      ]
-    }
-    또는
-    {"equals": {"key": "label", "value": "pneumonia"}}
+def _norm_quads(qs) -> List[str]:
+    if qs is None: return []
+    if isinstance(qs, str):
+        parts = [p for p in re.split(r"[,\s/]+", qs) if p]
+    else:
+        parts = [str(p) for p in qs if p]
+    out = []
+    for p in parts:
+        v = _norm_quad(p)
+        if v and v not in out: out.append(v)
+    return out
 
-    반환: [{"id": "...", "report_text_snippet": "...", "sim": 0.87, "metadata": {...}}, ...]
-    """
-    kb_id = kb_id or BEDROCK_KB_ID
-    if not kb_id:
-        raise RuntimeError("BEDROCK_KB_ID is not set")
+def _expand_quadrant_aliases(quads: List[str]) -> List[str]:
+    aliases = set()
+    for q in quads:
+        if not q: continue
+        aliases.add(q)
+        aliases.add(f"{q}_lobe")
+    return sorted(aliases)
 
-    req = {
-        "knowledgeBaseId": kb_id,
-        "retrievalConfiguration": {
-            "vectorSearchConfiguration": {
-                "numberOfResults": k
-            }
-        },
-        "input": {"text": query_text}
-    }
-    if metadata_filter:
-        req["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"] = metadata_filter
+def build_text_query(result: Dict[str, Any]) -> str:
+    """분석 결과로부터 검색 쿼리 생성"""
+    parts: List[str] = []
+    meta = result.get("metadata", {})
+    
+    # 라벨 추가
+    label = meta.get("label", "").lower()
+    if label: parts.append(label)
+    
+    # 사분면 정보 추가
+    quads = meta.get("quadrants", [])
+    if quads:
+        parts.extend([q.lower() for q in quads])
+    
+    if not parts:
+        parts = ["chest radiograph"]
+    
+    # 중복 제거하되 순서 유지
+    seen = set()
+    query = " ".join([p for p in parts if not (p in seen or seen.add(p))])
+    return query
 
-    items: List[Dict[str, Any]] = []
-    next_token: Optional[str] = None
-    pages = 0
+def build_filter(result: Dict[str, Any]) -> Optional[Dict]:
+    """메타데이터 필터 생성"""
+    meta = result.get("metadata", {})
+    label = (meta.get("label") or "").strip().lower() or None
+    raw_quads = meta.get("quadrants", [])
+    base_quads = _norm_quads(raw_quads)
+    quad_aliases = _expand_quadrant_aliases(base_quads)
+    
+    clauses = []
+    if label:
+        clauses.append({"equals": {"key": "label", "value": label}})
+    
+    if len(quad_aliases) == 1:
+        clauses.append({"contains": {"key": "quadrant", "value": quad_aliases[0]}})
+    elif len(quad_aliases) >= 2:
+        clauses.append({"in": {"key": "quadrant", "value": quad_aliases}})
+    
+    return {"andAll": clauses} if clauses else None
 
-    while True:
-        if next_token:
-            req["nextToken"] = next_token
-        try:
-            resp = agent_rt.retrieve(**req)
-        except Exception as e:
-            # 네트워크/권한/파서 오류 방어
-            raise RuntimeError(f"Bedrock KB retrieve failed: {e}") from e
+def extract_text_from_content(content: Any) -> Optional[str]:
+    """KB 검색 결과에서 텍스트 추출"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if "row" in content:
+            try:
+                return " | ".join(f"{c['columnName']}={c['columnValue']}" for c in content["row"])
+            except Exception:
+                return None
+    if isinstance(content, list):
+        for it in content:
+            t = extract_text_from_content(it)
+            if t:
+                return t
+    return None
 
-        for r in resp.get("retrievalResults", []) or []:
-            content = (r.get("content") or {}).get("text", "") or ""
-            # 소스 식별: s3 uri 또는 KB doc id
-            source = (
-                (r.get("location") or {}).get("s3Location", {}) or {}
-            ).get("uri") or (r.get("metadata") or {}).get("x-amz-bedrock-kb-doc-id")
-            score = r.get("score")
-            meta = r.get("metadata") or {}
+def build_context(hits: List[Dict[str, Any]], topk: int) -> Tuple[str, List[Tuple[int, str]]]:
+    """검색 결과로부터 컨텍스트 구성"""
+    ctx_chunks: List[str] = []
+    sources: List[Tuple[int, str]] = []
+    
+    for i, r in enumerate(hits[:topk], 1):
+        txt = extract_text_from_content(r.get("content"))
+        if txt:
+            ctx_chunks.append(f"[{i}] {txt.strip()}")
+        uri = r.get("location", {}).get("s3Location", {}).get("uri")
+        if uri:
+            sources.append((i, uri))
+    
+    context = "\n---\n".join(ctx_chunks)
+    return context, sources
 
-            items.append({
-                "id": source,
-                "report_text_snippet": content[:400].replace("\n", " "),
-                "sim": score,
-                "metadata": meta
-            })
 
-        next_token = resp.get("nextToken")
-        pages += 1
 
-        if not next_token or pages >= max_pages or len(items) >= k:
-            break
+def build_prompt_en(context: str, query: str) -> Tuple[List[Dict[str,str]], List[Dict[str,str]]]:
+    """LLM 프롬프트 생성"""
+    system = [{
+        "text": "You are a radiology drafting assistant. Write terse English radiology findings as bullet points. No narrative sentences."
+    }]
+    
+    user = [{
+        "text":f"""
+        "You are an assistant that drafts concise chest X-ray Findings.\n"
+        "- You are given a set of retrieved 'Context' texts.\n"
+        "- Output 3–5 bullet lines, each a short noun-phrase style statement.\n"
+        "- Prefer radiology phrasing (e.g., 'Right lower lobe consolidation', 'No pleural effusion').\n"
+        "- Do not include Impression/diagnosis or recommendations.\n"
+        "- No introductory header; just the bullet list.\n"
+        "- English only.\n"
+        If Context is empty, reply exactly:
+        <final>
+        - Insufficient evidence: no retrieved context
+        </final>
 
-    # 상위 k만 반환
-    return items[:k]
+        [Query]
+        {query}
 
-# -----------------------------------------------------------------------------
-# Sonnet 3.7로 보고서 생성
-# -----------------------------------------------------------------------------
-def generate_report_with_sonnet(
-    label_pred: str,
-    quadrant_pred: Optional[str],
-    qconf: Optional[float],
-    query_text: str,
-    neighbors: List[Dict[str, Any]],
-    model_id: Optional[str] = None,
-    max_tokens: int = 700,
-    temperature: float = 0.2,
-) -> Dict[str, Any]:
-    """
-    neighbors: kb_retrieve() 결과
-    반환: {"sections": {"findings": [...], "impression": [...]},
-           "evidence": {"sources": [...], "rationale": "..."},
-           "meta": {...}}
-    """
-    model_id = model_id or BEDROCK_KB_MODEL_ID
-    if not model_id:
-        raise RuntimeError("BEDROCK_KB_MODEL_ID is not set")
+        [Context]
+        {context}
+        """
+    }]
+    return system, user
 
-    system_prompt = """You are a radiology assistant generating concise, clinically sound chest X-ray reports.
-Rules:
-- Findings: 2–4 short sentences. Neutral, professional tone.
-- Impression: 1–2 sentences summarizing the key diagnosis or lack thereof.
-- Use laterality and lobe only if reasonably supported; if location confidence (qconf) is low, soften (e.g., "left lung lower zone").
-- Do not invent measurements. Prefer majority from retrieved context.
-- Return strict JSON only, no extra text.
-"""
+logger = logging.getLogger(__name__)
 
-    lines, src = [], []
-    for r in neighbors:
-        sid = r.get("id", "")
-        src.append(sid)
-        snippet = (r.get("report_text_snippet") or "").replace("\n", " ")
-        sim = r.get("sim", 0)
-        lines.append(f"- id={sid} | sim={sim}: {snippet}")
-    snippets = "\n".join(lines)
-
-    user_content = f"""Study:
-- label_pred: {label_pred}
-- quadrant_pred: {quadrant_pred}
-- qconf: {qconf}
-- query_text: {query_text}
-
-Top-{len(neighbors)} retrieved snippets:
-{snippets}
-
-Return JSON with keys: sections(findings[], impression[]), evidence(sources[], rationale), meta(label_pred, quadrant_pred, qconf).
-"""
-
-    body = {
-        "anthropic_version": "bedrock-2023-05-31",
-        "system": system_prompt,
-        "messages": [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": user_content}]
-            }
-        ],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        # 필요 시 멈춤 시퀀스와 포맷 힌트 추가 가능
-        # "stop_sequences": ["</json>"]
-    }
-
+def generate_findings(region: str, model_id: str, sys_msgs: List[Dict], user_msgs: List[Dict]) -> str:
+    """Bedrock을 사용하여 리포트 생성"""
+    brt = boto3.client("bedrock-runtime", region_name=region)
+    raw = ""
+    
     try:
-        resp = bedrock_rt.invoke_model(
+        resp = brt.converse(
             modelId=model_id,
-            accept="application/json",
-            contentType="application/json",
-            body=json.dumps(body),
+            system=sys_msgs,
+            messages=[{"role": "user", "content": user_msgs}],
+            inferenceConfig={
+                "maxTokens": MAX_TOKENS,
+                "temperature": TEMP,
+                "topP": TOP_P
+            },
         )
-        payload = json.loads(resp["body"].read())
-        text = "".join(
-            blk.get("text", "")
-            for blk in payload.get("content", []) or []
-        ).strip()
+        raw = resp["output"]["message"]["content"][0]["text"]
+        logger.info(f"Bedrock LLM raw response: {resp}")
+        logger.info(f"Bedrock prompt: {user_msgs}")
+        logger.info(f"Bedrock findings: {raw}")
     except Exception as e:
-        raise RuntimeError(f"Bedrock invoke_model failed: {e}") from e
+        logger.error(f"Bedrock inference failed: {e}")
+        raise
+    m = re.search(r"<final>\s*(.*?)\s*</final>", raw, flags=re.S|re.I)
+    return (m.group(1).strip() if m else raw.strip())
 
-    # Sonnet 출력이 반드시 JSON이라는 보장은 없으므로 방어
-    try:
-        obj = json.loads(text)
-    except Exception:
-        obj = {
-            "sections": {
-                "findings": [text[:400]],
-                "impression": []
-            },
-            "evidence": {
-                "sources": src[:3],
-                "rationale": "Generated with fallback parsing."
-            },
-            "meta": {
-                "label_pred": label_pred,
-                "quadrant_pred": quadrant_pred,
-                "qconf": qconf
+async def generate_report(result: Dict[str, Any], kb_id: str = BEDROCK_KB_ID, model_id: str = BEDROCK_MODEL_ID) -> Dict[str, Any]:
+    """분석 결과로부터 KB 검색 및 리포트 생성"""
+    # 1. Build query and filter
+    query = build_text_query(result)
+    filter_dict = build_filter(result)
+    
+    # 2. KB 검색
+    agent_rt = boto3.client("bedrock-agent-runtime", region_name=AWS_REGION)
+    hits = agent_rt.retrieve(
+        knowledgeBaseId=kb_id,
+        retrievalQuery={"text": query},
+        retrievalConfiguration={
+            "vectorSearchConfiguration": {
+                "numberOfResults": TOPK_DEFAULT,
+                **({"filter": filter_dict} if filter_dict else {})
             }
         }
-
-    # 필드 보정
-    obj.setdefault("sections", {})
-    obj["sections"].setdefault("findings", [])
-    obj["sections"].setdefault("impression", [])
-    obj.setdefault("evidence", {})
-    obj["evidence"].setdefault("sources", src[:3])
-    obj.setdefault("meta", {})
-    obj["meta"].update({
-        "label_pred": label_pred,
-        "quadrant_pred": quadrant_pred,
-        "qconf": qconf
-    })
-    return obj
+    ).get("retrievalResults", [])
+    
+    # 3. Build context
+    context, sources = build_context(hits, TOPK_DEFAULT)
+    
+    # 4. Generate report
+    sys_msgs, user_msgs = build_prompt_en(context, query)
+    findings = generate_findings(AWS_REGION, model_id, sys_msgs, user_msgs)
+    
+    # 5. Return results
+    return {
+        "report": findings,
+        "retrieval": {
+            "query": query,
+            "filter": filter_dict,
+            "sources": [{"index": idx, "uri": uri} for idx, uri in sources]
+        }
+    }

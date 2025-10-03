@@ -91,3 +91,7 @@ pip install -r requirements.txt
 ```bash
 curl -u orthanc:orthanc http://localhost:8042/studies  # → Study UID 리스트 확인 가능
 ```
+
+# docker 올리기
+`docker-compose -f docker-compose.dev.yml build --no-cache`
+`docker-compose -f docker-compose.dev.yml up`

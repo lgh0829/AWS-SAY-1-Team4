@@ -65,8 +65,9 @@ services:
     container_name: orchestrator_dev
     volumes:
       - ./orchestrator:/app
+      - sqlite_data:/var/lib/cxr-platform/db
     working_dir: /app
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'
     ports:
       - "8000:8000"
     hostname: cxr-orchestrator
@@ -80,3 +81,6 @@ services:
 networks:
   default:
     name: ohif-dev-network
+
+volumes:
+  sqlite_data:

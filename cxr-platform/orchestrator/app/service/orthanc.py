@@ -95,26 +95,62 @@ async def upload_dicom(dicom_path: Path) -> str:
             logging.error(f"Error during DICOM upload: {str(e)}")
             raise
 
-async def get_orthanc_study_id(study_uid: str) -> str | None:
+async def get_orthanc_study_id_by_uid(study_uid: str) -> str | None:
     """
-    study_uid (DICOM UID) → Orthanc internal ID 조회
+    StudyInstanceUID로 Orthanc 내부 ID를 조회합니다.
+    
+    1. /tools/lookup으로 빠른 조회 시도
+    2. 실패하면 /tools/find로 전체 검색
     """
+    logger = logging.getLogger(__name__)
     timeout = httpx.Timeout(20.0)
+    
     async with httpx.AsyncClient(auth=ORTHANC_AUTH, timeout=timeout) as client:
         try:
-            # Orthanc는 StudyInstanceUID를 쿼리할 수 없기 때문에
-            # expand=true로 전체 목록을 불러온 후 필터링
-            resp = await client.get(_orthanc_url("/studies?expand=true"))
-            resp.raise_for_status()
-            studies = resp.json()
-
-            for study in studies:
-                if study.get("MainDicomTags", {}).get("StudyInstanceUID") == study_uid:
-                    return study.get("ID")
+            # 1. /tools/lookup으로 시도
+            lookup_url = _orthanc_url(f"/tools/lookup")
+            resp = await client.post(
+                lookup_url,
+                json={"Level": "Study", "StudyInstanceUID": study_uid}
+            )
+            
+            if resp.status_code == 200:
+                result = resp.json()
+                if isinstance(result, str):  # Orthanc ID 반환됨
+                    logger.debug(f"Found study {study_uid} via lookup: {result}")
+                    return result
+            
+            # 2. /tools/find로 시도
+            find_url = _orthanc_url(f"/tools/find")
+            resp = await client.post(
+                find_url,
+                json={
+                    "Level": "Study",
+                    "Query": {
+                        "StudyInstanceUID": study_uid
+                    }
+                }
+            )
+            
+            if resp.status_code == 200:
+                studies = resp.json()
+                if studies and len(studies) > 0:
+                    study_id = studies[0]  # 첫 번째 매칭되는 연구 사용
+                    logger.debug(f"Found study {study_uid} via find: {study_id}")
+                    return study_id
+            
+            logger.warning(f"Study {study_uid} not found in Orthanc")
             return None
+            
         except Exception as e:
-            logging.error(f"Failed to get Orthanc ID for {study_uid}: {e}")
+            logger.error(f"Failed to get Orthanc ID for {study_uid}: {str(e)}")
             return None
+            
+async def get_orthanc_study_id(study_uid: str) -> str | None:
+    """
+    study_uid (DICOM UID) → Orthanc internal ID 조회 (레거시 메서드)
+    """
+    return await get_orthanc_study_id_by_uid(study_uid)
 
 async def get_study_modality(study_uid: str) -> str:
     """
@@ -196,39 +232,35 @@ async def mark_study_as_processed(study_id: str) -> bool:
     """
     Orthanc 내부 메타데이터에 처리 완료 표시를 남깁니다.
     """
-    url = _orthanc_url(f"/studies/{study_id}/metadata/processed")
+    logger = logging.getLogger(__name__)
     
-    # 디버깅 로그 추가
-    logging.debug(f"Marking study as processed: URL={url}")
+    # StudyInstanceUID로 Orthanc ID 조회
+    orthanc_id = await get_orthanc_study_id_by_uid(study_id)
+    if not orthanc_id:
+        logger.error(f"Could not find Orthanc ID for study: {study_id}")
+        return False
+        
+    url = _orthanc_url(f"/studies/{orthanc_id}/metadata/processed")
+    logger.debug(f"Marking study as processed: URL={url}")
     
     async with httpx.AsyncClient(auth=ORTHANC_AUTH) as client:
         try:
-            # 메타데이터에 "true" 문자열 저장
-            resp = await client.put(
-                url,
-                content='"true"',
-                headers={"Content-Type": "application/json"}
-            )
+            # 메타데이터에 raw 바이트로 "true" 저장
+            resp = await client.put(url, content=b"true")
             
             # 결과 로깅
-            logging.debug(f"Mark processed response: {resp.status_code}, body: {resp.text[:100]}")
+            logger.debug(f"Mark processed response: {resp.status_code}, body: {resp.text}")
             
             if resp.status_code == 404:
-                # 404 오류 처리: Orthanc는 때때로 ID 형식에 민감할 수 있음
-                # 별도 조회 시도
-                orthanc_id = await get_orthanc_study_id_by_uid(study_id)
-                if orthanc_id and orthanc_id != study_id:
-                    logging.warning(f"Study ID mismatch: {study_id} vs {orthanc_id}, retrying with correct ID")
-                    return await mark_study_as_processed(orthanc_id)
-                    
-                logging.error(f"Study not found in Orthanc: {study_id}")
+                logger.error(f"Study not found in Orthanc: {orthanc_id}")
                 return False
                 
             resp.raise_for_status()
-            logging.info(f"Marked study {study_id} as processed")
+            logger.info(f"Marked study {study_id} (Orthanc ID: {orthanc_id}) as processed")
             return True
+            
         except Exception as e:
-            logging.error(f"Failed to mark study as processed: {e}")
+            logger.error(f"Failed to mark study as processed: {str(e)}")
             return False
 
 

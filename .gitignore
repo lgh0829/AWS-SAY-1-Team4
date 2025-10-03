@@ -5,8 +5,9 @@ __pycache__/
 *.pyo
 *.gz
 *.pth
-*.pt
-*.dcm
+*.jpg
+*.png
+*.db
 
 # Distribution / packaging
 .Python
@@ -19,7 +20,8 @@ lib64/
 sdist/
 var/
 *.whl
-*.venv
+*.ve
+nv
 **/.env
 
 # Environments

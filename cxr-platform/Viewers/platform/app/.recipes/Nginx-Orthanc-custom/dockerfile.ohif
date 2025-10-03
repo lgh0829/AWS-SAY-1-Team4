@@ -18,7 +18,12 @@ COPY ./ /usr/src/app/
 RUN yarn config set workspaces-experimental true
 RUN yarn install
 
-# Copy the rest of the application code
+# Install additional dependencies for report-extension
+WORKDIR /usr/src/app/extensions/report-extension
+RUN yarn add axios @types/axios
+
+# Return to main directory
+WORKDIR /usr/src/app
 
 # set QUICK_BUILD to true to make the build faster for dev
 ENV APP_CONFIG=config/docker-nginx-orthanc.js
